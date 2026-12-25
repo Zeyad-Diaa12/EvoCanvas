@@ -15,7 +15,7 @@ def main():
 
     data = json.loads(args.recipe.read_text(encoding="utf-8"))
     height, width = data["size_hw"]
-    if not (1 <= height <= 512 and 1 <= width <= 512 and len(data["strokes"]) <= 600):
+    if not (1 <= height <= 512 and 1 <= width <= 512 and len(data["strokes"]) <= 2000):
         parser.error("Please provide a valid recipe exported by EvoCanvas.")
 
     image = render_from_recipe(data)

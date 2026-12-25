@@ -1,10 +1,18 @@
 from dataclasses import asdict, dataclass
 import csv
 import io
+import math
 import numpy as np
 
-from image_utils import compute_mse, compute_psnr, make_error_heatmap, palette_to_hex
-from shapes import SHAPE_NAMES, paint_shape, shape_mask_in_box, tight_box
+from image_utils import compute_mse, compute_psnr, palette_to_hex
+from shapes import (
+    SHAPE_NAMES,
+    Shape,
+    blend_pixels,
+    get_shape_mask,
+    get_tight_box,
+    paint_shape,
+)
 
 
 @dataclass(frozen=True)
@@ -24,8 +32,8 @@ class SearchConfig:
 
     @property
     def evals_per_round(self):
-        per_gen = self.num_nests + self.nests_abandoned
-        return self.num_nests + self.generations_per_round * per_gen
+        per_generation = self.num_nests + self.nests_abandoned
+        return self.num_nests + self.generations_per_round * per_generation
 
     @property
     def total_evals(self):
@@ -47,7 +55,7 @@ class RoundStats:
 
 
 class CuckooPainter:
-    """Paints a target image one geometric shape at a time using Cuckoo Search."""
+    """Rebuilds an image one geometric shape at a time using Cuckoo Search."""
 
     def __init__(self, target, palette, config=None):
         config = config or SearchConfig()
@@ -65,21 +73,22 @@ class CuckooPainter:
         self.palette_f = self.palette.astype(np.float32)
         self.rng = np.random.default_rng(config.seed)
 
-        blank = np.full_like(self.target, 255)
-        start_mse = compute_mse(blank, self.target)
+        # Start from a completely white canvas
+        white_canvas = np.full_like(self.target, 255)
+        start_mse = compute_mse(white_canvas, self.target)
 
-        self.frames = [blank]
+        self.frames = [white_canvas]
         self.mse_history = [start_mse]
         self.psnr_history = [compute_psnr(start_mse)]
         self.strokes = []
         self.logs = []
         self.shape_counts = {name: 0 for name in SHAPE_NAMES}
 
-        self.last_trial_image = blank
+        self.last_trial_image = white_canvas
         self.last_trial_mse = start_mse
         self.last_trial_box = None
         self.last_trial_shape = ""
-        self.current_radius = self._radius_for_round(0)
+        self.current_radius = self._max_radius_for_round(0)
 
         self.evaluations = 0
         self.host_replacements = 0
@@ -92,82 +101,103 @@ class CuckooPainter:
     def is_finished(self):
         return self.current_round >= self.config.rounds
 
-    def get_error_heatmap(self, round_idx=None):
-        idx = self.current_round if round_idx is None else round_idx
-        return make_error_heatmap(self.frames[idx], self.target)
+    def _max_radius_for_round(self, round_idx):
+        """Start with big shapes early, then shrink to smaller shapes for fine details."""
+        longest_side = max(self.height, self.width)
+        return max(0.7, (longest_side * 0.54) / (1.0 + round_idx * 0.16))
 
-    def _radius_for_round(self, round_idx):
-        longest = max(self.height, self.width)
-        return max(0.7, longest * 0.54 / (1.0 + round_idx * 0.16))
-
-    def _spawn_nests(self, count, error_cdf, max_radius):
-        nests = self.rng.random((count, 7))
-
+    def _random_shape(self, error_cdf, max_radius):
+        """Create one random candidate shape (a nest), biased toward high-error pixels."""
         if self.config.shape_family == "Mixed":
-            nests[:, 0] = np.floor(nests[:, 0] * len(SHAPE_NAMES))
+            kind = SHAPE_NAMES[int(self.rng.integers(len(SHAPE_NAMES)))]
         else:
-            nests[:, 0] = SHAPE_NAMES.index(self.config.shape_family)
+            kind = self.config.shape_family
 
-        picks = np.searchsorted(error_cdf, nests[:, 1] * error_cdf[-1], side="right")
-        picks = picks.clip(0, self.width * self.height - 1)
-        nests[:, 1] = picks % self.width
-        nests[:, 2] = picks // self.width
+        # Pick a pixel location with higher probability where the canvas error is still high
+        pick = int(np.searchsorted(error_cdf, self.rng.random() * error_cdf[-1], side="right"))
+        pick = min(pick, self.width * self.height - 1)
+        x = float(pick % self.width)
+        y = float(pick // self.width)
 
-        nests[:, 3:5] = 0.51 + max_radius * (nests[:, 3:5] ** 2)
-        nests[:, 5] *= 2.0 * np.pi
-        nests[:, 6] = (0.38 + 0.62 * nests[:, 6]) if self.config.translucent else 1.0
-        return nests
+        # Squaring random() makes smaller shapes slightly more common while still allowing big ones
+        rx = 0.51 + max_radius * (self.rng.random() ** 2)
+        ry = 0.51 + max_radius * (self.rng.random() ** 2)
+        angle = self.rng.random() * 2.0 * math.pi
+        alpha = (0.38 + 0.62 * self.rng.random()) if self.config.translucent else 1.0
 
-    def _levy_flight(self, nests, max_radius):
-        u, v = self.rng.normal(size=(2, len(nests), 6))
-        step = u / (np.maximum(np.abs(v), 1e-12) ** (1.0 / 1.5))
+        return Shape(kind=kind, x=x, y=y, rx=rx, ry=ry, angle=angle, alpha=alpha)
 
-        move = max(0.6, max_radius * 0.24)
-        scales = np.array([move, move, move * 0.6, move * 0.6, 0.27, 0.13])
-        nests[:, 1:] += self.config.levy_scale * step * scales
+    def _levy_flight(self, parent, max_radius):
+        """Mutate a shape using heavy-tailed Lévy steps (mostly small tweaks, occasional big jumps)."""
+        u = self.rng.normal(size=6)
+        v = self.rng.normal(size=6)
+        steps = u / (np.maximum(np.abs(v), 1e-12) ** (1.0 / 1.5))
 
-        low = [0.0, 0.0, 0.51, 0.51]
-        high = [self.width - 1.0, self.height - 1.0, max_radius + 1.0, max_radius + 1.0]
-        nests[:, 1:5] = np.clip(nests[:, 1:5], low, high)
-        nests[:, 5] %= 2.0 * np.pi
-        nests[:, 6] = nests[:, 6].clip(0.18, 1.0) if self.config.translucent else 1.0
-        return nests
+        step_x, step_y, step_rx, step_ry, step_angle, step_alpha = steps
+        move = max(0.6, max_radius * 0.24) * self.config.levy_scale
 
-    def _evaluate_nests(self, nests, canvas_f, pixel_errors, base_error_sum):
-        costs = np.empty(len(nests), dtype=np.float64)
-        colors = np.empty((len(nests), 3), dtype=np.float32)
+        new_x = float(np.clip(parent.x + step_x * move, 0.0, self.width - 1.0))
+        new_y = float(np.clip(parent.y + step_y * move, 0.0, self.height - 1.0))
+        new_rx = float(np.clip(parent.rx + step_rx * move * 0.6, 0.51, max_radius + 1.0))
+        new_ry = float(np.clip(parent.ry + step_ry * move * 0.6, 0.51, max_radius + 1.0))
+        new_angle = (parent.angle + step_angle * 0.27 * self.config.levy_scale) % (2.0 * math.pi)
+
+        if self.config.translucent:
+            new_alpha = float(np.clip(parent.alpha + step_alpha * 0.13 * self.config.levy_scale, 0.18, 1.0))
+        else:
+            new_alpha = 1.0
+
+        return Shape(
+            kind=parent.kind,
+            x=new_x,
+            y=new_y,
+            rx=new_rx,
+            ry=new_ry,
+            angle=new_angle,
+            alpha=new_alpha,
+        )
+
+    def _find_best_color(self, old_pixels, target_pixels, alpha):
+        """Calculate the ideal color for these pixels, then snap to the closest palette color."""
+        ideal_rgb = np.mean(old_pixels + (target_pixels - old_pixels) / alpha, axis=0)
+        distances = ((self.palette_f - ideal_rgb) ** 2).sum(axis=1)
+        closest_index = int(np.argmin(distances))
+        return self.palette_f[closest_index]
+
+    def _score_shape(self, shape, canvas_f, pixel_errors, total_error):
+        """Find a shape's best palette color and compute the new full-image MSE."""
+        self.evaluations += 1
         total_channels = float(self.target.size)
 
-        for i, params in enumerate(nests):
-            box, mask = shape_mask_in_box(params, self.height, self.width)
-            if mask is None:
-                costs[i] = base_error_sum / total_channels
-                colors[i] = self.palette_f[0]
-                continue
+        box, mask = get_shape_mask(shape, self.height, self.width)
+        if mask is None:
+            return total_error / total_channels, self.palette_f[0]
 
-            x0, y0, x1, y1 = box
-            alpha = float(params[6])
-            old_rgb = canvas_f[y0:y1, x0:x1][mask]
-            target_rgb = self.target_f[y0:y1, x0:x1][mask]
+        x0, y0, x1, y1 = box
+        old_pixels = canvas_f[y0:y1, x0:x1][mask]
+        target_pixels = self.target_f[y0:y1, x0:x1][mask]
 
-            # Ideal continuous RGB color for this shape and opacity
-            ideal_color = np.mean(old_rgb + (target_rgb - old_rgb) / alpha, axis=0)
+        chosen_color = self._find_best_color(old_pixels, target_pixels, shape.alpha)
+        blended = blend_pixels(old_pixels, chosen_color, shape.alpha)
 
-            # Snap to the closest available palette color
-            dists = ((self.palette_f - ideal_color) ** 2).sum(axis=1)
-            chosen = self.palette_f[int(np.argmin(dists))]
-            colors[i] = chosen
+        # Only the pixels covered by this shape changed, so update the total error directly
+        new_patch_error = ((blended - target_pixels) ** 2).sum(dtype=np.float64)
+        old_patch_error = pixel_errors[y0:y1, x0:x1][mask].sum(dtype=np.float64)
+        new_mse = (total_error - old_patch_error + new_patch_error) / total_channels
 
-            # Score exact 8-bit rounded blend only over covered pixels
-            blended = np.rint((1.0 - alpha) * old_rgb + alpha * chosen).clip(0, 255)
-            new_err = ((blended - target_rgb) ** 2).sum(dtype=np.float64)
-            old_err = pixel_errors[y0:y1, x0:x1][mask].sum(dtype=np.float64)
-            costs[i] = (base_error_sum + (new_err - old_err)) / total_channels
+        return new_mse, chosen_color
 
-        self.evaluations += len(nests)
-        return costs, colors
+    def _score_population(self, shapes, canvas_f, pixel_errors, total_error):
+        scores = []
+        colors = []
+        for shape in shapes:
+            mse_val, color = self._score_shape(shape, canvas_f, pixel_errors, total_error)
+            scores.append(mse_val)
+            colors.append(color)
+        return scores, colors
 
     def step(self):
+        """Run one round of Cuckoo Search and add at most one winning shape."""
         if self.is_finished:
             return
 
@@ -175,72 +205,83 @@ class CuckooPainter:
         n = cfg.num_nests
         canvas = self.frames[-1]
 
+        # Measure where the current canvas still differs from the target image
         canvas_f = canvas.astype(np.float32)
         pixel_errors = ((canvas_f - self.target_f) ** 2).sum(axis=2)
-        base_error_sum = float(pixel_errors.sum(dtype=np.float64))
+        total_error = float(pixel_errors.sum(dtype=np.float64))
 
         flat_errors = pixel_errors.ravel()
         error_cdf = np.cumsum(flat_errors + flat_errors.mean() * 0.1 + 1e-8)
-        radius = self._radius_for_round(self.current_round)
+
+        radius = self._max_radius_for_round(self.current_round)
         self.current_radius = radius
 
-        nests = self._spawn_nests(n, error_cdf, radius)
-        costs, colors = self._evaluate_nests(nests, canvas_f, pixel_errors, base_error_sum)
+        # 1. Initialize population of nests
+        nests = [self._random_shape(error_cdf, radius) for _ in range(n)]
+        scores, colors = self._score_population(nests, canvas_f, pixel_errors, total_error)
 
-        trials, trial_costs, trial_colors = nests, costs, colors
+        # 2. Evolve nests over generations
+        cuckoos, cuckoo_scores, cuckoo_colors = nests, scores, colors
         for _ in range(cfg.generations_per_round):
-            parents = nests[self.rng.integers(n, size=n)].copy()
-            trials = self._levy_flight(parents, radius)
-            trial_costs, trial_colors = self._evaluate_nests(
-                trials, canvas_f, pixel_errors, base_error_sum
+            # (a) Generate new cuckoo candidates via Lévy flights
+            cuckoos = [
+                self._levy_flight(nests[int(self.rng.integers(n))], radius)
+                for _ in range(n)
+            ]
+            cuckoo_scores, cuckoo_colors = self._score_population(
+                cuckoos, canvas_f, pixel_errors, total_error
             )
 
-            hosts = self.rng.integers(n, size=n)
-            for i, host in enumerate(hosts):
-                if trial_costs[i] < costs[host]:
-                    costs[host] = trial_costs[i]
-                    colors[host] = trial_colors[i]
-                    nests[host] = trials[i]
+            # (b) Each cuckoo competes against a random host nest
+            for i in range(n):
+                host = int(self.rng.integers(n))
+                if cuckoo_scores[i] < scores[host]:
+                    nests[host] = cuckoos[i]
+                    scores[host] = cuckoo_scores[i]
+                    colors[host] = cuckoo_colors[i]
                     self.host_replacements += 1
 
+            # (c) Abandon the worst nests and replace them with fresh random shapes
             drop = cfg.nests_abandoned
             if drop > 0:
-                worst = np.argsort(costs, kind="stable")[-drop:]
-                nests[worst] = self._spawn_nests(drop, error_cdf, radius)
-                costs[worst], colors[worst] = self._evaluate_nests(
-                    nests[worst], canvas_f, pixel_errors, base_error_sum
-                )
+                worst_indices = np.argsort(scores, kind="stable")[-drop:]
+                for idx in worst_indices:
+                    fresh_shape = self._random_shape(error_cdf, radius)
+                    nests[idx] = fresh_shape
+                    scores[idx], colors[idx] = self._score_shape(
+                        fresh_shape, canvas_f, pixel_errors, total_error
+                    )
 
-        # Record the last Lévy flight trial for live preview
-        challenger = trials[-1]
-        t_box, t_mask = shape_mask_in_box(challenger, self.height, self.width)
-        self.last_trial_box = tight_box(t_box, t_mask)
-        self.last_trial_image = paint_shape(canvas, t_box, t_mask, trial_colors[-1], float(challenger[6]))
-        self.last_trial_mse = float(trial_costs[-1])
-        self.last_trial_shape = SHAPE_NAMES[int(challenger[0])]
+        # Save the last Lévy flight trial so the UI can show what was just tested
+        trial_shape = cuckoos[-1]
+        t_box, t_mask = get_shape_mask(trial_shape, self.height, self.width)
+        self.last_trial_box = get_tight_box(t_box, t_mask)
+        self.last_trial_image = paint_shape(canvas, t_box, t_mask, cuckoo_colors[-1], trial_shape.alpha)
+        self.last_trial_mse = float(cuckoo_scores[-1])
+        self.last_trial_shape = trial_shape.kind
 
-        # Only add the best shape if it strictly lowers overall MSE
-        best = int(np.argmin(costs))
-        best_cost = float(costs[best])
-        accepted = best_cost < self.mse_history[-1]
+        # 3. Commit the single best nest only if it strictly lowers the canvas error
+        best_idx = int(np.argmin(scores))
+        best_mse = float(scores[best_idx])
+        accepted = best_mse < self.mse_history[-1]
         added_shape = ""
 
         if accepted:
-            params = nests[best]
-            b_box, b_mask = shape_mask_in_box(params, self.height, self.width)
-            canvas = paint_shape(canvas, b_box, b_mask, colors[best], float(params[6]))
-            added_shape = SHAPE_NAMES[int(params[0])]
+            winner = nests[best_idx]
+            w_box, w_mask = get_shape_mask(winner, self.height, self.width)
+            canvas = paint_shape(canvas, w_box, w_mask, colors[best_idx], winner.alpha)
+            added_shape = winner.kind
             self.shape_counts[added_shape] += 1
             self.strokes.append(
                 {
                     "round": self.current_round + 1,
                     "shape": added_shape,
-                    "params": params.tolist(),
-                    "rgb": colors[best].astype(int).tolist(),
+                    "params": winner.to_list(),
+                    "rgb": colors[best_idx].astype(int).tolist(),
                 }
             )
 
-        new_mse = best_cost if accepted else self.mse_history[-1]
+        new_mse = best_mse if accepted else self.mse_history[-1]
         new_psnr = compute_psnr(new_mse)
 
         self.frames.append(canvas)
@@ -300,7 +341,7 @@ class CuckooPainter:
             self.mse_history[0],
             self.mse_history[0],
             self.psnr_history[0],
-            round(self._radius_for_round(0), 3),
+            round(self._max_radius_for_round(0), 3),
             "",
         ])
         for row in self.logs:
