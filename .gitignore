@@ -2,5 +2,7 @@
 __pycache__/
 *.py[cod]
 .github/modernize/
+EvoCanvas_NotebookLM_Source.md
+paper/
 .DS_Store
 Thumbs.db

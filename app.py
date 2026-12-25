@@ -1,52 +1,44 @@
 """Run with: python -m streamlit run app.py"""
 from hashlib import sha256
 from io import BytesIO
-import json
-import numpy as np
+import math
+
 import pandas as pd
 from PIL import Image, UnidentifiedImageError
 import streamlit as st
 
 from cuckoo_search import CuckooPainter, SearchConfig
 from image_utils import (
-    encode_png,
+    enlarge,
     extract_palette,
     load_image,
-    make_palette_strip,
-    make_replay_gif,
+    palette_strip,
     palette_to_hex,
     parse_hex_palette,
-    prepare_preview,
 )
-from shapes import SHAPE_NAMES
+from shapes import SHAPE_NAMES, paint_shape, shape_box
+
+DEFAULT_COLORS = "#091A32 #225B83 #6EABB7 #E5DCB8 #F77C55 #FFFFFF"
+CHARTS = {
+    "MSE": ("mse", "MSE"),
+    "PSNR": ("psnr", "PSNR (dB)"),
+    "Time": ("seconds", "Search time (s)"),
+}
 
 st.set_page_config(page_title="EvoCanvas", layout="wide")
+state = st.session_state
 
 
-def reset_painter(target, palette, config, signature):
-    st.session_state.painter = CuckooPainter(target, palette, config)
-    st.session_state.signature = signature
-    st.session_state.mode = "idle"
-    st.session_state.cursor = 0
-    st.session_state.gif_bytes = None
-    st.session_state.pop("round_slider", None)
+def new_painter(target, palette, config):
+    state.painter = CuckooPainter(target, palette, config)
+    state.mode = "idle"
+    state.cursor = 0
 
 
-if "mode" not in st.session_state:
-    st.session_state.mode = "idle"
-if "cursor" not in st.session_state:
-    st.session_state.cursor = 0
-if "gif_bytes" not in st.session_state:
-    st.session_state.gif_bytes = None
-
-
-# --- Sidebar ---
 with st.sidebar:
     st.header("Image")
     uploaded = st.file_uploader(
-        "Upload a photo",
-        type=["png", "jpg", "jpeg", "webp"],
-        help="PNG, JPG, or WebP under 16 megapixels.",
+        "Upload a photo", type=["png", "jpg", "jpeg", "webp"], help="PNG, JPG or WebP under 16 megapixels."
     )
 
     st.divider()
@@ -55,333 +47,196 @@ with st.sidebar:
         "Resolution (px)",
         options=[32, 48, 64, 96, 128, 192, 256, 384, 512],
         value=256,
-        help="Longest edge of the working canvas. Higher keeps logos and fine text much clearer.",
+        help="Longest side of the canvas. Higher is sharper but slower.",
     )
-    shape_family = st.selectbox(
-        "Shape type",
-        ["Mixed", *SHAPE_NAMES],
-        help="Geometric shapes the algorithm can draw.",
-    )
-    palette_mode = st.radio(
-        "Palette",
-        ["Auto from image", "Custom hex"],
-        horizontal=True,
-    )
-    if palette_mode == "Auto from image":
-        num_colors = st.slider(
-            "Colors",
-            min_value=2,
-            max_value=128,
-            value=16,
-            step=2,
-            help="Number of dominant colors extracted from the uploaded image.",
-        )
-        custom_hex = ""
+    shape_family = st.selectbox("Shape type", ["Mixed", *SHAPE_NAMES])
+    custom_palette = st.radio("Palette", ["Auto from image", "Custom hex"], horizontal=True) == "Custom hex"
+    if custom_palette:
+        hex_colors = st.text_area("Hex colors", DEFAULT_COLORS, help="1 to 128 codes, separated by spaces or commas.")
     else:
-        custom_hex = st.text_area(
-            "Hex colors",
-            value="#091A32 #225B83 #6EABB7 #E5DCB8 #F77C55 #FFFFFF",
-            help="1 to 128 six-digit hex codes separated by spaces or commas.",
-        )
-        num_colors = 16
-
-    translucent = st.toggle(
-        "Translucent shapes",
-        value=True,
-        help="When enabled, overlapping shapes blend smoothly to create intermediate colors.",
-    )
+        num_colors = st.slider("Colors", 2, 128, 16, step=2, help="How many main colors to take from the image.")
+    translucent = st.toggle("Translucent shapes", True, help="Let overlapping shapes mix their colors.")
 
     st.divider()
     st.header("Cuckoo Search")
-    rounds = st.slider(
-        "Painting rounds",
-        min_value=10,
-        max_value=2000,
-        value=200,
-        step=10,
-        help="Total rounds to run. Each round adds at most one improving shape.",
-    )
-    num_nests = st.slider(
-        "Nests (population size)",
-        min_value=2,
-        max_value=64,
-        value=12,
-        step=2,
-        help="Candidate shapes tested in parallel per round. More nests improve quality but take longer.",
-    )
-    generations = st.slider(
-        "Generations per round",
-        min_value=1,
-        max_value=15,
-        value=2,
-        step=1,
-        help="How many Lévy-flight refinement loops run before picking the round's best shape.",
-    )
-    abandonment = st.slider(
-        "Abandonment rate",
-        min_value=0.0,
-        max_value=0.80,
-        value=0.25,
-        step=0.05,
-        help="Fraction of worst nests discarded and replaced with fresh random shapes each generation.",
-    )
-    levy_scale = st.slider(
-        "Lévy step size",
-        min_value=0.1,
-        max_value=5.0,
-        value=1.0,
-        step=0.1,
-        help="How far a Lévy flight mutates position, size, rotation, and opacity. Small = fine tweaks; large = big jumps.",
-    )
-    seed = int(
-        st.number_input(
-            "Random seed",
-            min_value=0,
-            max_value=999999,
-            value=42,
-            help="Same seed and settings reproduce the exact same run.",
-        )
-    )
-
     config = SearchConfig(
-        rounds=rounds,
-        num_nests=num_nests,
-        abandonment_rate=abandonment,
-        generations_per_round=generations,
+        rounds=st.slider("Painting rounds", 10, 2000, 200, step=10, help="Each round adds at most one shape."),
+        num_nests=st.slider("Nests", 2, 64, 12, step=2, help="How many shapes compete in a round."),
+        generations_per_round=st.slider(
+            "Generations per round", 1, 20, 10, help="More generations give better shapes but take longer."
+        ),
+        abandonment_rate=st.slider(
+            "Abandonment rate", 0.0, 0.8, 0.25, step=0.05, help="Share of the worst nests replaced in each generation."
+        ),
+        best_parent_rate=st.slider(
+            "Eggs from the best nest", 0.0, 1.0, 0.5, step=0.05, help="The other eggs start from a random nest."
+        ),
+        shrink_steps=st.toggle("Shrink steps", True, help="Take smaller steps in later generations."),
+        levy_scale=st.slider("Lévy step size", 0.1, 5.0, 1.0, step=0.1, help="How far an egg can move from its parent."),
         shape_family=shape_family,
-        seed=seed,
         translucent=translucent,
-        levy_scale=levy_scale,
+        seed=st.number_input("Random seed", 0, 999999, 42, help="The same seed gives the same painting."),
     )
-    st.caption(
-        f"{config.evals_per_round} shapes tested/round · "
-        f"{config.nests_abandoned} abandoned/gen · "
-        f"{config.total_evals:,} total"
-    )
+    st.caption(f"{config.evals_per_round} shapes tried per round, {config.evals_per_round * config.rounds:,} in total")
 
     st.divider()
     pace = st.select_slider(
-        "Playback speed (rounds/update)",
-        options=[1, 2, 4, 8, 16, 32],
-        value=4,
-        help="Only changes how fast the screen updates; does not affect the algorithm.",
+        "Playback speed (rounds per update)", options=[1, 2, 4, 8, 16, 32], value=4, help="Only changes the display."
     )
 
 
-# --- Main Header ---
 st.title("EvoCanvas")
-st.caption("Upload an image and watch Cuckoo Search recreate it one geometric shape at a time.")
+st.caption("Upload an image and watch Cuckoo Search recreate it one shape at a time.")
 
 if uploaded is None:
-    st.info("Upload a PNG, JPG, or WebP image from the sidebar to begin.")
+    st.info("Upload a PNG, JPG or WebP image from the sidebar to begin.")
     st.stop()
 
-
-# --- Load Target & Build Engine ---
 try:
-    target = load_image(BytesIO(uploaded.getvalue()), max_edge=max_edge)
+    target = load_image(BytesIO(uploaded.getvalue()), max_edge)
+    palette = parse_hex_palette(hex_colors) if custom_palette else extract_palette(target, num_colors)
 except (OSError, ValueError, UnidentifiedImageError, Image.DecompressionBombError) as err:
-    st.error(f"Could not load image: {err}")
+    st.error(str(err))
     st.stop()
 
-if palette_mode == "Auto from image":
-    palette = extract_palette(target, num_colors)
-else:
-    try:
-        palette = parse_hex_palette(custom_hex)
-    except ValueError as err:
-        st.error(str(err))
-        st.stop()
+signature = (config, target.shape, sha256(target.tobytes()).digest(), palette.tobytes())
+if state.get("signature") != signature:
+    new_painter(target, palette, config)
+    state.signature = signature
 
-signature = (
-    config,
-    sha256(target.tobytes()).digest(),
-    target.shape,
-    palette.tobytes(),
-)
-if st.session_state.get("signature") != signature:
-    reset_painter(target, palette, config, signature)
-
-painter: CuckooPainter = st.session_state.painter
-is_busy = st.session_state.mode != "idle"
+painter = state.painter
+is_busy = state.mode != "idle"
 
 
-# --- Controls ---
-def toggle_run():
-    if st.session_state.mode != "idle":
-        st.session_state.mode = "idle"
-    else:
-        st.session_state.mode = "paint"
-        st.session_state.cursor = painter.current_round
-        st.session_state.gif_bytes = None
+def start_or_pause():
+    state.mode = "idle" if state.mode != "idle" else "paint"
+    state.cursor = painter.current_round
 
 
 def step_once():
     painter.step()
-    st.session_state.cursor = painter.current_round
-    st.session_state.gif_bytes = None
+    state.cursor = painter.current_round
 
 
 def start_replay():
-    st.session_state.mode = "replay"
-    st.session_state.cursor = 0
+    state.mode = "replay"
+    state.cursor = 0
 
 
-def reset_run():
-    reset_painter(target, palette, config, signature)
+def show_picked_round():
+    state.cursor = state.picked_round
 
 
-def scrub_changed():
-    st.session_state.cursor = st.session_state.round_slider
+if is_busy:
+    main_label = "Pause"
+elif painter.is_finished:
+    main_label = "Done"
+elif painter.current_round > 0:
+    main_label = "Resume"
+else:
+    main_label = "Start painting"
 
-
-def build_gif():
-    st.session_state.gif_bytes = make_replay_gif(painter.frames)
-
-
-b1, b2, b3, b4 = st.columns([1.4, 1, 1, 1])
-main_label = (
-    "Pause"
-    if is_busy
-    else ("Start painting" if painter.current_round == 0 else ("Resume" if not painter.is_finished else "Done"))
+start, step, replay, reset = st.columns([1.4, 1, 1, 1])
+start.button(
+    main_label,
+    type="primary",
+    disabled=painter.is_finished and not is_busy,
+    on_click=start_or_pause,
+    width="stretch",
 )
-b1.button(main_label, type="primary", disabled=painter.is_finished and not is_busy, on_click=toggle_run, width="stretch")
-b2.button("Step once", disabled=is_busy or painter.is_finished, on_click=step_once, width="stretch")
-b3.button("Replay", disabled=is_busy or painter.current_round == 0, on_click=start_replay, width="stretch")
-b4.button("Reset", on_click=reset_run, width="stretch")
+step.button("Step once", disabled=is_busy or painter.is_finished, on_click=step_once, width="stretch")
+replay.button("Replay", disabled=is_busy or painter.current_round == 0, on_click=start_replay, width="stretch")
+reset.button("Reset", on_click=new_painter, args=(target, palette, config), width="stretch")
 
-v1, v2 = st.columns([1.2, 1])
-middle_view = v1.radio(
-    "Middle panel",
-    options=["Latest trial", "Previous round"],
-    horizontal=True,
-)
-chart_mode = v2.radio(
-    "Chart metric",
-    options=["MSE (error)", "PSNR (dB)"],
-    horizontal=True,
-)
+left, right = st.columns(2)
+show_trial = left.radio("Middle panel", ["Latest trial", "Previous round"], horizontal=True) == "Latest trial"
+chart = right.radio("Chart", list(CHARTS), horizontal=True)
 
 
-# --- Live View ---
+def advance():
+    """Move the painting or the replay forward by a few rounds."""
+    if state.mode == "paint":
+        for _ in range(pace):
+            painter.step()
+        state.cursor = painter.current_round
+        finished = painter.is_finished
+    else:
+        state.cursor = min(painter.current_round, state.cursor + pace)
+        finished = state.cursor == painter.current_round
+
+    if finished:
+        state.mode = "idle"
+        st.rerun()
+
+
+def show_numbers(result, reduction):
+    columns = st.columns(6)
+    columns[0].metric("Round", f"{result.round} / {config.rounds}")
+    columns[1].metric("Shapes added", result.shapes)
+    columns[2].metric("Shapes tried", f"{result.evaluations:,}")
+    columns[3].metric("Search time", f"{result.seconds:.1f} s")
+    columns[4].metric("MSE", f"{result.mse:,.1f}", f"-{reduction:.1f}%" if result.round else None, delta_color="inverse")
+    columns[5].metric("PSNR", "∞" if math.isinf(result.psnr) else f"{result.psnr:.2f} dB")
+    st.progress(result.round / config.rounds)
+
+
+def show_trial_shape(before):
+    """Show the last egg of the round on top of the canvas it was tried on."""
+    egg = painter.last_egg
+    picture = before.copy()
+    paint_shape(picture, egg.shape, egg.color)
+    st.subheader("Latest trial")
+    st.image(enlarge(picture, box=shape_box(egg.shape, painter.height, painter.width)), width="stretch")
+    st.caption(f"{egg.shape.kind}, MSE {egg.mse:,.1f}")
+
+
 @st.fragment(run_every=0.18 if is_busy else None)
 def live_view():
-    if st.session_state.mode == "paint":
-        for _ in range(min(pace, config.rounds - painter.current_round)):
-            painter.step()
-        st.session_state.cursor = painter.current_round
-        if painter.is_finished:
-            st.session_state.mode = "idle"
-            st.rerun()
-    elif st.session_state.mode == "replay":
-        st.session_state.cursor = min(painter.current_round, st.session_state.cursor + pace)
-        if st.session_state.cursor >= painter.current_round:
-            st.session_state.mode = "idle"
-            st.rerun()
+    if state.mode != "idle":
+        advance()
 
-    idx = st.session_state.cursor
-    reviewing = idx != painter.current_round or st.session_state.mode == "replay"
-    mse_val = painter.mse_history[idx]
-    psnr_val = painter.psnr_history[idx]
-    shapes_now = painter.logs[idx - 1].shapes_added if idx > 0 else 0
-    reduction = 100.0 * (1.0 - mse_val / painter.mse_history[0]) if painter.mse_history[0] > 0 else 0.0
+    result = painter.history[state.cursor]
+    start_mse = painter.history[0].mse
+    reduction = 100 * (1 - result.mse / start_mse) if start_mse else 0
+    show_numbers(result, reduction)
 
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Round", f"{idx} / {config.rounds}")
-    m2.metric("Shapes added", f"{shapes_now}")
-    m3.metric("MSE (error)", f"{mse_val:,.1f}", f"-{reduction:.1f}%" if idx > 0 else None, delta_color="inverse")
-    m4.metric("PSNR (quality)", "∞ dB" if np.isinf(psnr_val) else f"{psnr_val:.2f} dB")
-    st.progress(idx / config.rounds)
-
-    col_ref, col_mid, col_best = st.columns(3)
-    with col_ref:
+    original, middle, painting = st.columns(3)
+    with original:
         st.subheader("Original")
-        st.image(prepare_preview(painter.target), width="stretch")
+        st.image(enlarge(painter.target), width="stretch")
         st.caption(f"{uploaded.name} ({painter.width} × {painter.height} px)")
 
-    with col_mid:
-        if middle_view == "Previous round" or reviewing:
-            prev = max(0, idx - 1)
-            st.subheader(f"Round {prev}")
-            st.image(prepare_preview(painter.frames[prev]), width="stretch")
-            st.caption("Previous step for comparison.")
+    with middle:
+        previous = max(0, state.cursor - 1)
+        before = painter.canvas_at(previous)
+        is_latest = 0 < state.cursor == painter.current_round and state.mode != "replay"
+        if show_trial and is_latest:
+            show_trial_shape(before)
         else:
-            st.subheader("Latest trial")
-            box = painter.last_trial_box if idx > 0 else None
-            st.image(prepare_preview(painter.last_trial_image, box=box), width="stretch")
-            if idx > 0:
-                st.caption(f"{painter.last_trial_shape} · trial MSE {painter.last_trial_mse:,.1f}")
-            else:
-                st.caption("Gold box highlights a candidate shape tested during search.")
+            st.subheader(f"Round {previous}")
+            st.image(enlarge(before), width="stretch")
+            st.caption("The canvas one round earlier.")
 
-    with col_best:
-        st.subheader(f"Painting (round {idx})")
-        st.image(prepare_preview(painter.frames[idx]), width="stretch")
-        st.caption(f"{reduction:.1f}% error reduced" if idx > 0 else "Blank white canvas")
+    with painting:
+        st.subheader(f"Painting (round {state.cursor})")
+        st.image(enlarge(painter.canvas_at(state.cursor)), width="stretch")
+        st.caption(f"{reduction:.1f}% of the error removed")
 
-    if idx > 0:
-        if chart_mode == "PSNR (dB)":
-            finite_psnr = [v if np.isfinite(v) else np.nan for v in painter.psnr_history[: idx + 1]]
-            df = pd.DataFrame({"PSNR (dB)": finite_psnr})
-        else:
-            df = pd.DataFrame({"MSE": painter.mse_history[: idx + 1]})
-        st.line_chart(df, height=220)
+    if state.cursor > 0:
+        field, label = CHARTS[chart]
+        values = [getattr(r, field) for r in painter.history[: state.cursor + 1]]
+        st.line_chart(pd.DataFrame({label: values}), height=220)
 
-    st.caption(f"Active palette ({len(painter.palette)} colors)")
-    st.image(make_palette_strip(painter.palette), width="stretch")
+    st.caption(f"Palette ({len(painter.palette)} colors)")
+    st.image(palette_strip(painter.palette), width="stretch")
 
 
 live_view()
 
 
-# --- History Scrubber & Exports ---
 if not is_busy and painter.current_round > 0:
-    st.session_state.round_slider = st.session_state.cursor
-    st.slider(
-        "Inspect round",
-        min_value=0,
-        max_value=painter.current_round,
-        key="round_slider",
-        on_change=scrub_changed,
-    )
-
-    e1, e2, e3, e4 = st.columns(4)
-    e1.download_button(
-        "PNG",
-        data=encode_png(painter.frames[-1]),
-        file_name="painting.png",
-        mime="image/png",
-        on_click="ignore",
-        width="stretch",
-    )
-    e2.download_button(
-        "CSV",
-        data=painter.to_csv(),
-        file_name="history.csv",
-        mime="text/csv",
-        on_click="ignore",
-        width="stretch",
-    )
-    e3.download_button(
-        "JSON",
-        data=json.dumps(painter.to_recipe(), indent=2),
-        file_name="shapes.json",
-        mime="application/json",
-        on_click="ignore",
-        width="stretch",
-    )
-    if st.session_state.gif_bytes is None:
-        e4.button("Prepare GIF", on_click=build_gif, width="stretch")
-    else:
-        e4.download_button(
-            "Download GIF",
-            data=st.session_state.gif_bytes,
-            file_name="painting.gif",
-            mime="image/gif",
-            on_click="ignore",
-            width="stretch",
-        )
-
+    state.picked_round = state.cursor
+    st.slider("Inspect round", 0, painter.current_round, key="picked_round", on_change=show_picked_round)
 
 with st.expander("Palette hex codes"):
     st.code(" ".join(palette_to_hex(painter.palette)), language=None)
